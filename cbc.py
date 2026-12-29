@@ -129,3 +129,109 @@ def vwap_anchored(candles: List[Candle]) -> Optional[float]:
         pv += tp * c.volume
         vol += c.volume
     return pv / vol if vol > 0 else None
+
+
+def rsi_last(candles: List[Candle], period: int = 14) -> Optional[float]:
+    """RSI de Wilder sobre los cierres. None si no hay suficientes velas."""
+    if len(candles) < period + 1:
+        return None
+    gains = 0.0
+    losses = 0.0
+    for i in range(1, period + 1):
+        d = candles[i].close - candles[i - 1].close
+        if d >= 0:
+            gains += d
+        else:
+            losses -= d
+    avg_gain = gains / period
+    avg_loss = losses / period
+    for i in range(period + 1, len(candles)):
+        d = candles[i].close - candles[i - 1].close
+        g = d if d > 0 else 0.0
+        l = -d if d < 0 else 0.0
+        avg_gain = (avg_gain * (period - 1) + g) / period
+        avg_loss = (avg_loss * (period - 1) + l) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def _avg_range(candles: List[Candle], period: int = 20) -> Optional[float]:
+    """Rango medio (high-low) de las ultimas N velas. Normalizador del breakout."""
+    tail = candles[-period:]
+    if not tail:
+        return None
+    rng = sum(c.high - c.low for c in tail) / len(tail)
+    return rng if rng > 0 else None
+
+
+def signal_score(candles: List[Candle], side: str) -> float:
+    """
+    Puntua la calidad de una senal de flip CBC (0-100). Componentes:
+
+      1. Fuerza del breakout (40 pts): cuanto se paso el close MAS ALLA del
+         nivel roto (maximo previo para LONG / minimo previo para SHORT),
+         medido en rangos medios de 20 velas. Tope: 3 rangos.
+      2. Volumen (25 pts): volumen de la vela senal vs su media de 20 periodos
+         (tope 2x la media).
+      3. Tendencia (20 pts): acuerdo con EMA50/EMA200 en la direccion de la senal.
+      4. Momentum RSI (15 pts): RSI(14) a favor de la direccion, con penalizacion
+         en extremos (sobrecompra/sobreventa pueden anticipar agotamiento).
+
+    Cuanto mas alto, mejor senal.
+    """
+    if len(candles) < 3:
+        return 0.0
+    last = candles[-1]
+    prev = candles[-2]
+    score = 0.0
+
+    # 1) Fuerza del breakout respecto al nivel roto (40 pts)
+    ref = prev.high if side == "LONG" else prev.low
+    rng = _avg_range(candles, 20)
+    if rng:
+        dist = abs(last.close - ref) / rng
+        score += 40.0 * min(dist / 3.0, 1.0)
+
+    # 2) Volumen senal vs media 20 (25 pts, tope 2x)
+    vols = [c.volume for c in candles[-20:] if c.volume > 0]
+    if len(vols) >= 5:
+        avg_vol = sum(vols[:-1]) / (len(vols) - 1)
+        if avg_vol > 0:
+            ratio = last.volume / avg_vol
+            score += 25.0 * min(ratio / 2.0, 1.0)
+
+    # 3) Tendencia EMA50/EMA200 (20 pts)
+    e50 = ema_last(candles, 50)
+    e200 = ema_last(candles, 200)
+    if e50 is not None and e200 is not None:
+        if side == "LONG":
+            if last.close > e50 > e200:
+                score += 20.0
+            elif last.close > e200:
+                score += 10.0
+        else:
+            if last.close < e50 < e200:
+                score += 20.0
+            elif last.close < e200:
+                score += 10.0
+    elif e50 is not None:
+        if (side == "LONG" and last.close > e50) or (side == "SHORT" and last.close < e50):
+            score += 10.0
+
+    # 4) Momentum RSI (15 pts): a favor de la direccion, castigo en extremos
+    rsi = rsi_last(candles, 14)
+    if rsi is not None:
+        if side == "LONG":
+            if 55.0 <= rsi <= 75.0:
+                score += 15.0
+            elif 50.0 <= rsi < 55.0 or 75.0 < rsi <= 80.0:
+                score += 7.0
+        else:
+            if 25.0 <= rsi <= 45.0:
+                score += 15.0
+            elif 45.0 < rsi <= 50.0 or 20.0 <= rsi < 25.0:
+                score += 7.0
+
+    return round(min(score, 100.0), 1)

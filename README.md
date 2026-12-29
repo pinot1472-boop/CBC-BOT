@@ -109,7 +109,28 @@ python tests/test_cbc.py
 ```
 
 Cubre: estados y flips, reversión, rango lateral sin señal, remuestreado HTF
-(buckets + vela incompleta descartada), CBC HTF y EMA/VWAP.
+(buckets + vela incompleta descartada), CBC HTF, EMA/VWAP y ranking de score.
+
+## 🏆 Selección de las mejores señales (TOP_SIGNALS)
+
+En cada ciclo el bot **no envía todas las señales**: primero recolecta TODAS
+las candidatas del scan, las puntúa con un score 0–100 y **solo envía las N
+mejores** (default `TOP_SIGNALS=3`; pon `0` para enviar todas).
+
+El score pondera 4 cualidades (función `signal_score()` en `cbc.py`):
+
+| Componente | Puntos | Qué mide |
+|---|---|---|
+| Fuerza del breakout | 40 | Cuánto se pasó el close MÁS ALLÁ del nivel roto (máximo previo para LONG / mínimo previo para SHORT), en rangos medios de 20 velas (tope 3 rangos) |
+| Volumen | 25 | Volumen de la vela señal vs su media de 20 periodos (tope 2×) |
+| Tendencia | 20 | Acuerdo con EMA50/EMA200 en la dirección de la señal |
+| Momentum RSI | 15 | RSI(14) a favor de la dirección, con castigo en sobrecompra/sobreventa extremo |
+
+- Las señales que **no** entraron al top NO se marcan como procesadas: se
+  re-evalúan en el siguiente ciclo por si mejoran su puntuación.
+- El mensaje de Telegram incluye medalla (🥇🥈🥉), posición TOP, el score,
+  el estado CBC LTF/HTF y el marcador ⚡REVERSAL.
+- Si `TRADE_ENABLED=true`, solo se ejecutan órdenes de las TOP N enviadas.
 
 ## Diferencias con el script de TradingView (limitaciones conocidas)
 

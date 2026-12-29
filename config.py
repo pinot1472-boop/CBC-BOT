@@ -61,6 +61,8 @@ class Cfg:
     KLINE_LIMIT = _i("KLINE_LIMIT", 1000)
     MAX_SYMBOLS = _i("MAX_SYMBOLS", 0)
     SYMBOL_FILTER = [x.strip().upper() for x in _s("SYMBOL_FILTER").split(",") if x.strip()]
+    # Cuantas senales (las mejores por score) enviar por ciclo. 0 = todas.
+    TOP_SIGNALS = _i("TOP_SIGNALS", 3)
 
     # Senales CBC
     # SIGNAL_SOURCE: "ltf" (flip en TF del grafico), "htf" (flip en HTF), "both"

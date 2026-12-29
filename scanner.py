@@ -1,14 +1,18 @@
 """
-Scanner CBC (MapleStax CBC v2.00 portado):
+Scanner CBC (MapleStax CBC v2.00 portado) + ranking de las mejores senales:
   1. Descarga TODOS los pares swap USDT de BingX (o filtro/top-N por volumen).
   2. Para cada par baja velas del TF base (CANDLE_INTERVAL) y las remuestrea
-     al HTF (HTF_TIMEFRAME) descartando la vela en curso.
+     al HTF (HTF_TIMEFRAME), descartando la vela en curso.
   3. Calcula la maquina de estados CBC (close > high[1] / close < low[1],
      rupturas estrictas) en TF base y en HTF, solo sobre velas CONFIRMADAS.
   4. Senal = flip CBC en la fuente configurada (ltf/htf/both), con filtros
      opcionales: acuerdo HTF, VWAP, EMA200, nube EMA9/20.
-  5. Envia senal a Telegram y, si TRADE_ENABLED=true, orden a mercado en BingX.
-  6. Persiste estado (posicion y ultima senal por simbolo) en JSON.
+  5. RANKEA TODAS las candidatas del ciclo con signal_score() (0-100: fuerza
+     del breakout, volumen, tendencia EMA50/200, RSI) y SOLO ENVIA las top
+     TOP_SIGNALS (default 3; 0 = enviar todas). Las que no entran al top NO se
+     marcan como procesadas: se re-evaluan en el siguiente ciclo.
+  6. Envia mensaje a Telegram y, si TRADE_ENABLED=true, orden a mercado en BingX.
+  7. Persiste el estado (posicion y ultima senal por simbolo) en JSON.
 """
 import asyncio
 import json
@@ -57,8 +61,9 @@ class Scanner:
     # ---------- ciclo ----------
     async def run_forever(self):
         log.info(
-            "Scanner CBC iniciado | base=%s htf=%s source=%s | TRADE_ENABLED=%s",
-            cfg.CANDLE_INTERVAL, cfg.HTF_TIMEFRAME, cfg.SIGNAL_SOURCE, cfg.TRADE_ENABLED,
+            "Scanner CBC iniciado | base=%s htf=%s source=%s | TRADE_ENABLED=%s | TOP_SIGNALS=%s",
+            cfg.CANDLE_INTERVAL, cfg.HTF_TIMEFRAME, cfg.SIGNAL_SOURCE,
+            cfg.TRADE_ENABLED, cfg.TOP_SIGNALS or "todas",
         )
         while True:
             try:
@@ -68,49 +73,102 @@ class Scanner:
             await asyncio.sleep(cfg.SCAN_INTERVAL_SEC)
 
     async def scan_cycle(self):
-        # MAX_SYMBOLS > 0 -> top N por volumen 24h; 0 -> todos los pares USDT
+        self._cycle_count += 1
+
+        # 1) Recolectar y rankear TODAS las senales candidatas del ciclo
+        candidates = await self.collect_candidates()
+        log.info("Ciclo #%d | %d senales candidatas", self._cycle_count, len(candidates))
+        if not candidates:
+            self._save_state()
+            return
+
+        # 2) Seleccionar solo las TOP_SIGNALS mejores (0 = todas)
+        top = candidates if cfg.TOP_SIGNALS <= 0 else candidates[: cfg.TOP_SIGNALS]
+        skipped = len(candidates) - len(top)
+        if skipped > 0:
+            log.info(
+                "Top %d seleccionadas; %d descartadas (peor score enviado: %.1f)",
+                len(top), skipped, top[-1]["score"],
+            )
+
+        # 3) Enviar solo las mejores
+        for rank, cand in enumerate(top, start=1):
+            await self._dispatch(cand, rank)
+
+        self._save_state()
+
+    async def collect_candidates(self) -> list:
+        """Evalua todos los simbolos y devuelve candidatas rankeadas por score."""
         symbols = await self.bingx.swap_usdt_symbols(top_n=cfg.MAX_SYMBOLS)
         if cfg.SYMBOL_FILTER:
             symbols = [s for s in symbols if s in cfg.SYMBOL_FILTER]
 
-        self._cycle_count += 1
-        log.info("Ciclo #%d | %d simbolos", self._cycle_count, len(symbols))
-
+        candidates = []
         for symbol in symbols:
             try:
-                await self.process_symbol(symbol)
+                cand = await self._evaluate_symbol(symbol)
+                if cand is not None:
+                    candidates.append(cand)
             except BingXError as e:
                 log.debug("%s: error API %s", symbol, e)
             except Exception as e:  # noqa: BLE001
                 log.warning("%s: error %s", symbol, e)
             await asyncio.sleep(0.12)  # no saturar el rate limit publico
 
-        self._save_state()
+        candidates.sort(key=lambda c: c["score"], reverse=True)
+        return candidates
 
-    # ---------- senal por simbolo ----------
-    def _confirmed_rows(self, raw: list) -> list:
-        """Descarta la ultima vela si aun no cerro (BingX envia la vela en curso)."""
+    def _interval_ms(self) -> int:
+        unit = cfg.CANDLE_INTERVAL[-1].lower()
+        try:
+            n = int(cfg.CANDLE_INTERVAL[:-1])
+        except ValueError:
+            return 60_000
+        mult = {"m": 60, "h": 3600, "d": 86400, "w": 604800}.get(unit, 60)
+        return n * mult * 1000
+
+    async def _evaluate_symbol(self, symbol: str):
+        """Devuelve una candidata {symbol, side, score, ...} o None.
+        NO modifica estado ni envia nada (solo lectura)."""
+        raw = await self.bingx.klines(symbol, cfg.CANDLE_INTERVAL, cfg.KLINE_LIMIT)
+        if len(raw) < 30:
+            return None
+        # descartar la ultima vela si aun no cerro (BingX envia la vela en curso)
         now_ms = int(time.time() * 1000)
-        if raw and raw[-1]["time"] + cfg.BASE_MS > now_ms:
-            return raw[:-1]
-        return raw
-
-    def _eval_symbol(self, candles: list):
-        """Devuelve (senal, info) evaluado en la ultima vela confirmada.
-        senal: 'LONG' | 'SHORT' | None."""
+        rows = raw[:-1] if raw[-1]["time"] + self._interval_ms() > now_ms else raw
+        candles = [Candle(**k) for k in rows]
         if len(candles) < 3:
-            return None, None
+            return None
 
-        # --- TF base (LTF) ---
+        side, extra = self._detect_signal(candles)
+        if side is None:
+            return None
+
+        st = self.state.get(symbol) or {"pos": 0, "last_signal_bar": 0}
+        last = candles[-1]
+        if last.time <= st.get("last_signal_bar", 0):
+            return None  # senal de esta vela ya procesada/enviada
+
+        score = cbc.signal_score(candles, side)
+        cand = {
+            "symbol": symbol,
+            "side": side,
+            "score": score,
+            "price": last.close,
+            "bar_time": last.time,
+        }
+        cand.update(extra)
+        return cand
+
+    def _detect_signal(self, candles: list):
+        """Detecta el flip CBC (LTF/HTF segun config) y aplica los filtros.
+        Devuelve (side, info) — side None si no hay senal."""
         ltf_info = cbc.last_bar_info(candles)
-
-        # --- HTF: remuestrear y evaluar (misma maquina de estados) ---
         htf_candles = cbc.resample(candles, cfg.HTF_MS, drop_incomplete=False)
         htf_info = cbc.last_bar_info(htf_candles) if len(htf_candles) >= 3 else None
 
         side = None
         source = None
-
         want_ltf = cfg.SIGNAL_SOURCE in ("ltf", "both")
         want_htf = cfg.SIGNAL_SOURCE in ("htf", "both")
 
@@ -123,79 +181,67 @@ class Scanner:
         elif want_htf and htf_info and htf_info["bear_flip"]:
             side, source = "SHORT", "HTF"
 
+        info = {
+            "source": source,
+            "ltf_state": ltf_info["state"] if ltf_info else None,
+            "htf_state": htf_info["state"] if htf_info else None,
+            "reversal": bool(ltf_info and ltf_info["reversal"]),
+        }
         if side is None:
-            return None, (ltf_info, htf_info)
+            return None, info
 
-        # --- Filtro de acuerdo HTF (como las velas de agreement del script) ---
+        # Filtro de acuerdo HTF (como las velas de agreement del script)
         if cfg.REQUIRE_HTF_AGREEMENT and htf_info:
-            htf_bull = htf_info["state"]
-            if (side == "LONG") != htf_bull:
-                return None, (ltf_info, htf_info)
+            if (side == "LONG") != htf_info["state"]:
+                return None, info
 
-        # --- Filtros opcionales: VWAP / EMA200 / nube EMA9-20 ---
+        # Filtros opcionales: VWAP / EMA200 / nube EMA9-20
         last = candles[-1]
         if cfg.USE_VWAP_FILTER:
             v = cbc.vwap_anchored(candles)
             if v is not None and ((side == "LONG") != (last.close > v)):
-                return None, (ltf_info, htf_info)
+                return None, info
         if cfg.USE_EMA200_FILTER:
             e200 = cbc.ema_last(candles, 200)
             if e200 is not None and ((side == "LONG") != (last.close > e200)):
-                return None, (ltf_info, htf_info)
+                return None, info
         if cfg.USE_EMA_CLOUD_FILTER:
             e9 = cbc.ema_last(candles, 9)
             e20 = cbc.ema_last(candles, 20)
             if e9 is not None and e20 is not None:
-                cloud_bull = e9 >= e20
-                if (side == "LONG") != cloud_bull:
-                    return None, (ltf_info, htf_info)
+                if (side == "LONG") != (e9 >= e20):
+                    return None, info
 
-        return side, (ltf_info, htf_info, source)
+        return side, info
 
-    async def process_symbol(self, symbol: str):
-        raw = await self.bingx.klines(symbol, cfg.CANDLE_INTERVAL, cfg.KLINE_LIMIT)
-        if len(raw) < 30:
-            return
-        rows = self._confirmed_rows(raw)
-        candles = [Candle(**k) for k in rows]
-        if len(candles) < 3:
-            return
+    async def _dispatch(self, cand: dict, rank: int):
+        """Marca la senal como procesada, envia Telegram y ejecuta orden si aplica."""
+        symbol = cand["symbol"]
+        side = cand["side"]
 
-        side, info = self._eval_symbol(candles)
         st = self.state.setdefault(symbol, {"pos": 0, "last_signal_bar": 0})
-        last = candles[-1]
-        if side is None:
-            return
-        if last.time <= st.get("last_signal_bar", 0):
-            return  # senal de esta vela ya procesada
-
-        # Alternancia: solo entrar si no estamos ya en esa direccion
-        if side == "LONG" and st["pos"] > 0:
-            return
-        if side == "SHORT" and st["pos"] < 0:
-            return
-
+        if cand["bar_time"] <= st.get("last_signal_bar", 0):
+            return  # ya procesada (doble dispatch improbable, pero seguro)
         st["pos"] = 1 if side == "LONG" else -1
-        st["last_signal_bar"] = last.time
+        st["last_signal_bar"] = cand["bar_time"]
 
-        ltf_info, htf_info, source = info
-        ltf_state = "Bullish" if ltf_info["state"] else "Bearish"
-        htf_state = "—"
-        if htf_info:
-            htf_state = "Bullish" if htf_info["state"] else "Bearish"
-        rev = " ⚡REVERSAL" if ltf_info["reversal"] else ""
-
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, "🏅")
+        ltf_state = "—" if cand.get("ltf_state") is None else ("Bullish" if cand["ltf_state"] else "Bearish")
+        htf_state = "—" if cand.get("htf_state") is None else ("Bullish" if cand["htf_state"] else "Bearish")
+        rev = " ⚡REVERSAL" if cand.get("reversal") else ""
         msg = (
-            f"{'🟢' if side == 'LONG' else '🔴'} <b>CBC {side}{rev}</b> — {symbol}\n"
-            f"Flip en: {source} | CBC {cfg.CANDLE_INTERVAL}: {ltf_state} | "
+            f"{medal} <b>TOP {rank} — CBC {side}{rev}</b> — {symbol}\n"
+            f"Score: <b>{cand['score']:.1f}</b>/100\n"
+            f"Flip en: {cand.get('source', '?')} | CBC {cfg.CANDLE_INTERVAL}: {ltf_state} | "
             f"CBC {cfg.HTF_TIMEFRAME}: {htf_state}\n"
-            f"Precio: {last.close}\n"
-            f"Hora vela: {time.strftime('%Y-%m-%d %H:%M', time.gmtime(last.time / 1000))} UTC"
+            f"Precio: {cand['price']}\n"
+            f"Hora vela: {time.strftime('%Y-%m-%d %H:%M', time.gmtime(cand['bar_time'] / 1000))} UTC"
         )
         await telegram.send_text(self.session, msg)
+        log.info("ENVIADA top %d | %s %s | score %.1f", rank, symbol, side, cand["score"])
 
         if cfg.TRADE_ENABLED and self.bingx.api_key:
-            await self._execute_trade(symbol, side, last.close)
+            await self._execute_trade(symbol, side, cand["price"])
 
     async def _execute_trade(self, symbol: str, side: str, price: float):
         """Cierra la posicion contraria (si existe) y abre la nueva a mercado."""

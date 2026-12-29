@@ -31,6 +31,9 @@ class BingXClient:
         self.api_secret = api_secret
         self._contracts_cache = None
         self._contracts_cache_ts = 0.0
+        self._topn_cache = None
+        self._topn_cache_key = None
+        self._topn_cache_ts = 0.0
 
     # ---------- helpers ----------
     @staticmethod
@@ -67,27 +70,37 @@ class BingXClient:
         """
         Pares perpetual swap cotizados en USDT.
         Si top_n > 0, devuelve los top_n con mayor volumen 24h (quoteVolume),
-        consultando el ticker de cada simbolo (lento: se usa solo bajo demanda).
+        consultando el ticker de cada simbolo (lento: se cachea 1 hora).
         Si top_n == 0, devuelve todos en el orden de la API.
         """
         now = time.time()
-        if self._contracts_cache and now - self._contracts_cache_ts < 3600 and not top_n:
-            return self._contracts_cache
-        data = await self._public_get("/openApi/swap/v2/quote/contracts", {})
-        pairs = []
-        for c in data or []:
-            # currency = moneda de margen/cotizacion; status 1 = activo
-            if str(c.get("currency", "")).upper() == "USDT" and c.get("status") == 1:
-                symbol = c.get("symbol", "")
-                if symbol:
-                    pairs.append(symbol)
-        if not top_n:
+        cache_key = top_n or 0
+        if (
+            self._topn_cache
+            and self._topn_cache_key == cache_key
+            and now - self._topn_cache_ts < 3600
+        ):
+            return self._topn_cache
+
+        if self._contracts_cache and now - self._contracts_cache_ts < 3600:
+            pairs = self._contracts_cache
+        else:
+            data = await self._public_get("/openApi/swap/v2/quote/contracts", {})
+            pairs = []
+            for c in data or []:
+                # currency = moneda de margen/cotizacion; status 1 = activo
+                if str(c.get("currency", "")).upper() == "USDT" and c.get("status") == 1:
+                    symbol = c.get("symbol", "")
+                    if symbol:
+                        pairs.append(symbol)
             self._contracts_cache = pairs
             self._contracts_cache_ts = now
             log.info("Contratos swap USDT en BingX: %d", len(pairs))
+
+        if not top_n:
             return pairs
 
-        # Top N por volumen 24h (una consulta de ticker por simbolo)
+        # Top N por volumen 24h (una consulta de ticker por simbolo; se cachea)
         scored = []
         for symbol in pairs:
             try:
@@ -101,7 +114,10 @@ class BingXClient:
             await asyncio.sleep(0.03)
         scored.sort(key=lambda p: -p[1])
         result = [s for s, _ in scored[:top_n]]
-        log.info("Top %d simbolos por volumen 24h", top_n)
+        self._topn_cache = result
+        self._topn_cache_key = cache_key
+        self._topn_cache_ts = now
+        log.info("Top %d simbolos por volumen 24h (cacheado 1h)", top_n)
         return result
 
     async def klines(self, symbol: str, interval: str, limit: int) -> list:
